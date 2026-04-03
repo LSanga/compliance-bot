@@ -1,0 +1,59 @@
+# Compliance Evidence Screenshot Bot — Example Configuration
+# Replace URLs, login endpoints, and system names with your own.
+
+timestamp:
+  opacity: 200
+  font_size: 28
+  position: bottom-right
+  margin: 20
+  bg_color: [0, 0, 0]
+  text_color: [255, 255, 255]
+  border_color: [255, 0, 0]
+  border_width: 3
+
+profiles:
+  security:
+    description: Security team – full access to all systems
+    systems:
+    - aws
+    - status-page
+  devops:
+    description: DevOps team
+    systems:
+    - aws
+    - status-page
+  public:
+    description: Public systems only (no login required)
+    systems:
+    - status-page
+
+systems:
+  aws:
+    login_url: YOUR_AWS_LOGIN
+    max_tabs: 3
+    evidence:
+    - url: https://us-east-1.console.aws.amazon.com/securityhub/home?region=us-east-1#/summary
+      category: Monitoring
+      file_name: securityhub-overview
+      description: Show Security Hub is enabled and summary of findings
+    - url: https://us-east-1.console.aws.amazon.com/kms/home?region=eu-west-1#/kms/keys
+      category: Encryption
+      file_name: kms-encryption-at-rest
+      description: Show KMS keys for data encrypted at rest
+
+  status-page:
+    login_url: null
+    delay: 0
+    page_timeout: 10
+    evidence:
+    - url: https://status.example.com/uptime
+      capture_mode: fullpage
+      category: Availability
+      file_name: systems-uptime
+      description: Status page uptime history
+
+gui:
+  date_subfolder: true
+  timestamp_after_capture: true
+  maximize_window: false
+  auto_import_har: true
