@@ -1,46 +1,148 @@
-# Compliance Evidence Screenshot Bot — Example Configuration
-# Replace URLs, login endpoints, and system names with your own.
-
 timestamp:
   opacity: 200
-  font_size: 28
+  font_size: 20
   position: bottom-right
   margin: 20
-  bg_color: [0, 0, 0]
-  text_color: [255, 255, 255]
-  border_color: [255, 0, 0]
+  bg_color:
+  - 0
+  - 0
+  - 0
+  text_color:
+  - 255
+  - 255
+  - 255
+  border_color:
+  - 255
+  - 0
+  - 0
   border_width: 3
-
 profiles:
   security:
-    description: Security team – full access to all systems
+    description: Security team
     systems:
-    - aws
+    - aws-prod
+    - aws-security
+    - okta
+    - sharepoint
+    - incident-io
     - status-page
   devops:
     description: DevOps team
     systems:
-    - aws
+    - aws-prod
+    - sharepoint
+    - incident-io
     - status-page
   public:
     description: Public systems only (no login required)
     systems:
     - status-page
-
 systems:
-  aws:
-    login_url: YOUR_AWS_LOGIN
-    max_tabs: 3
+  aws-prod:
+    login_url: https://your-company.okta.com/app/amazon_aws/YOUR_APP_ID/sso/saml
+    login_hint: Select ReadOnly role
+    aws_account_alias: your-company-production
+    aws_account_id: '123456789012'
+    max_tabs: 5
     evidence:
+    - url: https://us-east-1.console.aws.amazon.com/inspector/v2/home?region=us-east-1#/dashboard
+      capture_mode: fullpage
+      category: Vulnerability Management
+      file_name: inspector-activated
+      description: Show that AWS Inspector is activated
+    - url: https://us-east-1.console.aws.amazon.com/guardduty/home?region=us-east-1#/findings
+      category: Threat Detection
+      file_name: guardduty-findings
+      description: Show GuardDuty is enabled with no critical findings
     - url: https://us-east-1.console.aws.amazon.com/securityhub/home?region=us-east-1#/summary
       category: Monitoring
       file_name: securityhub-overview
       description: Show Security Hub is enabled and summary of findings
-    - url: https://us-east-1.console.aws.amazon.com/kms/home?region=eu-west-1#/kms/keys
+    - url: https://us-east-1.console.aws.amazon.com/wafv2/homev2/web-acls?region=eu-west-1#/
+      category: Network Security
+      file_name: aws-waf-enabled
+      description: Show that AWS WAF is enabled
+    - url: https://eu-west-1.console.aws.amazon.com/kms/home?region=eu-west-1#/kms/keys
       category: Encryption
-      file_name: kms-encryption-at-rest
+      file_name: aws-kms-encryption-at-rest
       description: Show KMS keys for data encrypted at rest
-
+    session_file: sessions/aws-prod.login.json
+    session_disabled: true
+  aws-security:
+    login_url: https://your-company.okta.com/app/amazon_aws/YOUR_APP_ID/sso/saml
+    login_hint: Select ReadOnly role
+    aws_account_alias: your-company-security
+    aws_account_id: '987654321098'
+    evidence:
+    - url: https://eu-west-1.console.aws.amazon.com/guardduty/home?region=eu-west-1#/linked-accounts
+      category: Security
+      file_name: aws-gd-enabled-prod
+      description: GuardDuty enabled in production account
+      type_selector: input[aria-label*='Search Account ID']
+      type_text: Account ID = 123456789012
+    session_file: sessions/aws-security.login.json
+    session_disabled: true
+  okta:
+    login_url: https://your-company-admin.okta.com/
+    max_tabs: 2
+    evidence:
+    - url: https://your-company-admin.okta.com/admin/group/YOUR_GROUP_ID_2
+      capture_mode: fullpage
+      category: Admin access
+      file_name: okta-super-admins
+      description: Show all users who can log in Okta as Superadmins
+    session_disabled: true
+  gitlab:
+    login_url: https://your-company.okta.com/app/gitlab/YOUR_GITLAB_APP_ID/sso/saml
+    host: gitlab.example.com
+    evidence:
+    - url: https://gitlab.example.com/groups/your-org/-/security/policies?type=SCAN_EXECUTION
+      category: Code Scanning
+      file_name: gitlab-dependency-scanner
+    - dynamic_url: gitlab_latest_mr
+      project_id: 111
+      project_path: your-org/project
+      file_name: gitlab-latest-mr
+      description: Latest merged merge request
+      category: Code Review
+    - dynamic_url: gitlab_latest_pipeline
+      project_id: 111
+      project_path: your-org/project
+      file_name: gitlab-latest-pipeline
+      description: CI/CD pipeline for latest merged MR
+      category: Code Review
+    max_tabs: 5
+    session_file: sessions/gitlab.login.json
+  jira:
+    login_url: https://your-company.atlassian.net/
+    evidence:
+    - url: https://your-company.atlassian.net/browse/AAA-1234
+      file_name: jira-ticket-example
+      description: Example Jira ticket for compliance evidence
+      category: Tracking
+      capture_mode: fullpage
+    max_tabs: 5
+    session_disabled: true
+  sharepoint:
+    login_url: https://login.microsoftonline.com/
+    evidence:
+    - url: https://your-tenant.sharepoint.com/sites/Example/SitePages/Example.aspx
+      capture_mode: fullpage
+      category: Example
+      file_name: sharepoint-page
+      description: Sharepoint page example
+    session_file: sessions/sharepoint.har.json
+    session_disabled: true
+  incident-io:
+    login_url: https://app.incident.io/login
+    delay: 0
+    page_timeout: 10
+    evidence:
+    - url: https://app.incident.io/your-org/incidents
+      category: Security
+      file_name: incident-io-incidents
+      description: Incidents overview
+    session_disabled: true
   status-page:
     login_url: null
     delay: 0
@@ -49,11 +151,17 @@ systems:
     - url: https://status.example.com/uptime
       capture_mode: fullpage
       category: Availability
-      file_name: systems-uptime
-      description: Status page uptime history
-
+      file_name: systems-uptime-1
+      description: Status page uptime - part 1
+    - url: https://status.example.com/uptime?page=2
+      capture_mode: fullpage
+      category: Availability
+      file_name: systems-uptime-2
+      description: Status page uptime - part 2
 gui:
   date_subfolder: true
   timestamp_after_capture: true
-  maximize_window: false
+  maximize_window: true
   auto_import_har: true
+  save_session_after_login: true
+  skip_existing_files: false

@@ -38,7 +38,10 @@ def load_timestamp_config(config_path: Path | None = None) -> dict:
     """Load timestamp settings from config.yaml, falling back to built-in defaults."""
     cfg = dict(FALLBACK_DEFAULTS)
     if config_path is None:
-        config_path = Path(__file__).parent / "config.yaml"
+        if getattr(sys, 'frozen', False):
+            config_path = Path(sys.executable).resolve().parent / "config.yaml"
+        else:
+            config_path = Path(__file__).parent / "config.yaml"
     if config_path.exists():
         with open(config_path, "r") as f:
             data = yaml.safe_load(f) or {}
@@ -198,6 +201,11 @@ def main():
         metavar="DIR",
         help="Custom output directory for timestamped images (default: <evidence_dir>/timestamped)",
     )
+    parser.add_argument(
+        "--no-overwrite",
+        action="store_true",
+        help="Skip images that already have a timestamped version",
+    )
     args = parser.parse_args()
 
     evidence_dir = Path(args.evidence_dir)
@@ -213,6 +221,7 @@ def main():
     timestamped_dir = Path(args.output) if args.output else evidence_dir / "timestamped"
 
     processed = 0
+    skipped = 0
     failed = 0
 
     for entry in manifest:
@@ -225,6 +234,11 @@ def main():
             failed += 1
             continue
 
+        if args.no_overwrite and dst.exists():
+            print(f"  [SKIP] Already exists: {entry['file_path']}")
+            skipped += 1
+            continue
+
         try:
             apply_timestamp(src, dst, timestamp, args.position, args.opacity, args.font_size, ts_cfg)
             print(f"  [OK]   {entry['file_path']}")
@@ -234,6 +248,8 @@ def main():
             failed += 1
 
     print(f"\nTimestamped {processed}/{len(manifest)} images.")
+    if skipped:
+        print(f"{skipped} skipped (already exist).")
     if failed:
         print(f"{failed} failed — see errors above.")
     print(f"Output: {timestamped_dir}")

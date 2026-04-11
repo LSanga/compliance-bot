@@ -12,6 +12,7 @@ then captures all configured evidence pages.
 import argparse
 import http.cookiejar
 import json
+import os
 import subprocess
 import sys
 import time
@@ -19,24 +20,44 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import yaml
+
+from resolve import resolve_dynamic_urls
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
 
 # ── Configuration ────────────────────────────────────────────────────────────
 # Set to False to save screenshots directly under the output dir without a date subfolder.
 USE_DATE_FOLDER = True
 
-# Default seconds to wait after page load before taking a screenshot.
-DEFAULT_DELAY = 3
+# Default extra seconds to wait after page load before taking a screenshot.
+# Set to 0 because smart page-load detection handles the wait automatically.
+# Override per-system or per-evidence with 'delay' when pages need extra time.
+DEFAULT_DELAY = 0
 
 # Default maximum concurrent browser tabs per system.
-DEFAULT_MAX_TABS = 3
+DEFAULT_MAX_TABS = 5
 
 # Page load timeout in milliseconds.
 PAGE_TIMEOUT_MS = 60_000
 
+# Max time (ms) to wait for network to go idle after the page's 'load' event.
+# Pages with constant polling (analytics, WebSockets) will proceed after this
+# timeout without blocking the capture.
+NETWORK_IDLE_TIMEOUT_MS = 5_000
+
+# Shared settle time (seconds) after all pages in a batch reach 'load'.
+# Gives SPAs a moment for async rendering before screenshots.  Pages that
+# need longer should set a per-evidence or per-system 'delay'.
+SETTLE_DELAY_S = 1
+
 # Default number of retries when an evidence capture fails.
 DEFAULT_RETRIES = 2
 # ─────────────────────────────────────────────────────────────────────────────
+
+# Resolve the app directory (where config.yaml lives).
+if getattr(sys, 'frozen', False):
+    _APP_DIR = Path(sys.executable).resolve().parent
+else:
+    _APP_DIR = Path(__file__).resolve().parent
 
 
 def load_config(config_path: str) -> dict:
@@ -63,6 +84,8 @@ def load_config(config_path: str) -> dict:
             sys.exit(1)
         for i, item in enumerate(system["evidence"]):
             for field in ("url", "file_name", "description"):
+                if field == "url" and item.get("dynamic_url"):
+                    continue  # URL will be resolved at runtime
                 if field not in item:
                     print(
                         f"Error: evidence #{i + 1} in '{system_name}' is missing '{field}'."
@@ -82,12 +105,18 @@ def resolve_profile(config: dict, profile_name: str) -> list[str]:
     return profiles[profile_name]["systems"]
 
 
-def detect_system_from_har(har_path: str, systems: dict) -> str | None:
+def detect_system_from_har(har_path: str, systems: dict) -> str | list[str] | None:
     """Detect which configured system a HAR file belongs to by matching domains.
 
     Extracts domains from HAR request URLs and matches them against the
-    evidence URLs configured for each system. Returns the system name with
-    the most domain overlap, or None if no match is found.
+    evidence URLs configured for each system.  For AWS HAR files with an
+    ``aws-userInfo`` cookie, the account alias/ID is used to disambiguate
+    multiple systems that share the same domain.
+
+    Returns:
+      - A single system name if there's a clear best match
+      - A list of system names if multiple systems tie (ambiguous)
+      - None if no match is found
     """
     from urllib.parse import urlparse
 
@@ -100,9 +129,11 @@ def detect_system_from_har(har_path: str, systems: dict) -> str | None:
     except (json.JSONDecodeError, OSError):
         return None
 
+    entries = har.get("log", {}).get("entries", [])
+
     # Collect unique hostnames from HAR entries
     har_domains = set()
-    for entry in har.get("log", {}).get("entries", []):
+    for entry in entries:
         url = entry.get("request", {}).get("url", "")
         try:
             host = urlparse(url).hostname
@@ -114,33 +145,167 @@ def detect_system_from_har(har_path: str, systems: dict) -> str | None:
     if not har_domains:
         return None
 
+    # Extract AWS account info from aws-userInfo cookie (if present)
+    aws_alias = None
+    aws_account_id = None
+    for entry in entries:
+        for cookie in entry.get("request", {}).get("cookies", []):
+            if cookie.get("name") == "aws-userInfo":
+                try:
+                    from urllib.parse import unquote
+                    info = json.loads(unquote(cookie["value"]))
+                    aws_alias = info.get("alias", "").lower()
+                    # Extract account ID from ARN: arn:aws:sts::123456789012:...
+                    arn = info.get("arn", "")
+                    parts = arn.split(":")
+                    if len(parts) >= 5 and parts[4]:
+                        aws_account_id = parts[4]
+                except Exception:
+                    pass
+                break
+        if aws_alias:
+            break
+
     # Score each system by how many of its evidence domains appear in the HAR
-    best_system = None
-    best_score = 0
+    scores: dict[str, int] = {}
     for sys_name, sys_cfg in systems.items():
         if sys_cfg.get("disabled"):
             continue
+        # Skip public systems (no login)
+        if not sys_cfg.get("login_url"):
+            continue
         sys_domains = set()
         for item in sys_cfg.get("evidence", []):
+            url = item.get("url", "")
+            if not url:
+                continue
             try:
-                host = urlparse(item["url"]).hostname
+                host = urlparse(url).hostname
                 if host:
                     sys_domains.add(host.lower())
             except Exception:
                 continue
         overlap = len(har_domains & sys_domains)
-        if overlap > best_score:
-            best_score = overlap
-            best_system = sys_name
+        if overlap > 0:
+            scores[sys_name] = overlap
 
-    return best_system
+    if not scores:
+        return None
+
+    best_score = max(scores.values())
+    tied = [name for name, score in scores.items() if score == best_score]
+
+    # If we have AWS account info and multiple systems tie, disambiguate
+    if len(tied) > 1 and (aws_alias or aws_account_id):
+        for sys_name in tied:
+            sys_cfg = systems[sys_name]
+            cfg_alias = str(sys_cfg.get("aws_account_alias", "")).lower()
+            cfg_id = str(sys_cfg.get("aws_account_id", ""))
+            if cfg_id and cfg_id == aws_account_id:
+                return sys_name
+            if cfg_alias and cfg_alias == aws_alias:
+                return sys_name
+
+    if len(tied) == 1:
+        return tied[0]
+    return tied  # Ambiguous — caller must disambiguate
 
 
-def import_cookies_to_session(cookies_file: str, system_name: str, output_dir: str) -> str:
+AWS_CONSOLE_SUFFIX = ".console.aws.amazon.com"
+AWS_PARENT_DOMAIN = ".aws.amazon.com"
+
+
+def _fix_aws_cookie_scopes(pw_cookies: list[dict], evidence_urls: list[str]) -> int:
+    """Fix cookie domain scopes for AWS console HAR imports.
+
+    HAR exports only record the request URL hostname, not the original cookie
+    `Domain` attribute. This causes two problems:
+
+    1. **Broad-scope cookies mis-scoped**: Cookies originally set on
+       ``.aws.amazon.com`` (shared by console AND signin) appear in the HAR
+       under a specific subdomain like ``eu-west-1.console.aws.amazon.com``.
+       The OAuth sign-in redirect to ``signin.aws.amazon.com`` can't see them
+       → login page.  Fix: promote cookies that appear on multiple console
+       subdomains to ``.aws.amazon.com``.
+
+    2. **Region-scoped cookies missing**: Cookies from one region don't cover
+       other regions' subdomains.  Fix: duplicate remaining console-only
+       cookies to all region subdomains referenced by evidence URLs.
+
+    Returns the number of cookies added/modified.
+    """
+    from urllib.parse import urlparse
+
+    # ── Step 1: promote shared cookies to .aws.amazon.com ────────────
+    # Cookies that appear on multiple AWS console subdomains were originally
+    # set on a broad parent domain.
+    console_domains = {
+        c["domain"] for c in pw_cookies if c["domain"].endswith(AWS_CONSOLE_SUFFIX)
+    }
+    changed = 0
+    if len(console_domains) >= 2:
+        # Count cookie names per AWS console subdomain
+        name_domains: dict[str, set[str]] = {}
+        for c in pw_cookies:
+            if c["domain"] in console_domains:
+                name_domains.setdefault(c["name"], set()).add(c["domain"])
+
+        shared_names = {name for name, doms in name_domains.items() if len(doms) >= 2}
+
+        if shared_names:
+            # Remove duplicates across subdomains; keep one copy on .aws.amazon.com
+            promoted: dict[str, dict] = {}  # name -> cookie
+            to_remove = []
+            for i, c in enumerate(pw_cookies):
+                if c["domain"] in console_domains and c["name"] in shared_names:
+                    if c["name"] not in promoted:
+                        promoted[c["name"]] = dict(c, domain=AWS_PARENT_DOMAIN)
+                    to_remove.append(i)
+
+            # Remove old entries in reverse order to maintain indices
+            for i in reversed(to_remove):
+                pw_cookies.pop(i)
+            pw_cookies.extend(promoted.values())
+            changed += len(promoted)
+
+    # ── Step 2: duplicate region-scoped cookies to needed regions ─────
+    needed_domains = set()
+    for url in evidence_urls:
+        try:
+            host = urlparse(url).hostname or ""
+        except Exception:
+            continue
+        if host.endswith(AWS_CONSOLE_SUFFIX):
+            needed_domains.add(host)
+
+    if needed_domains:
+        cookie_domains = {c["domain"] for c in pw_cookies}
+        region_domains = {d for d in cookie_domains if d.endswith(AWS_CONSOLE_SUFFIX)}
+        missing_domains = needed_domains - cookie_domains
+        if missing_domains and region_domains:
+            source_domain = max(
+                region_domains,
+                key=lambda d: sum(1 for c in pw_cookies if c["domain"] == d),
+            )
+            source_cookies = [c for c in pw_cookies if c["domain"] == source_domain]
+            for target_domain in sorted(missing_domains):
+                for cookie in source_cookies:
+                    pw_cookies.append(dict(cookie, domain=target_domain))
+                    changed += 1
+
+    return changed
+
+
+def import_cookies_to_session(cookies_file: str, system_name: str, output_dir: str,
+                              evidence_urls: list[str] | None = None) -> str:
     """Import cookies from a HAR file (Firefox DevTools export) into a Playwright session JSON.
 
     To export: open Firefox DevTools → Network tab → record page load → gear icon → Save All As HAR.
     Also supports Firefox cookie txt files as fallback.
+
+    If *evidence_urls* is provided, AWS console cookies are promoted to the
+    correct parent domain and duplicated across all region subdomains.
+    region subdomains referenced by the evidence URLs.
 
     Returns the path to the generated session JSON file.
     """
@@ -211,14 +376,20 @@ def import_cookies_to_session(cookies_file: str, system_name: str, output_dir: s
     # Filter out cookies with no domain (Playwright requires domain or url)
     pw_cookies = [c for c in pw_cookies if c.get("domain")]
 
+    # Fix AWS console cookie scopes (promote broad cookies, duplicate across regions)
+    scope_fixed = 0
+    if evidence_urls:
+        scope_fixed = _fix_aws_cookie_scopes(pw_cookies, evidence_urls)
+
     session = {"cookies": pw_cookies, "origins": []}
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    session_path = out_dir / f"{system_name}.json"
+    session_path = out_dir / f"{system_name}.har.json"
     with open(session_path, "w") as f:
         json.dump(session, f, indent=2)
 
-    print(f"  [{system_name.upper()}] Imported {len(pw_cookies)} cookies -> {session_path}")
+    scope_note = f" ({scope_fixed} scope-fixed)" if scope_fixed else ""
+    print(f"  [{system_name.upper()}] Imported {len(pw_cookies)} cookies{scope_note} -> {session_path}")
     return str(session_path)
 
 
@@ -272,6 +443,26 @@ def _looks_like_login_redirect(page_url: str, target_url: str) -> bool:
     if page_host == target_host:
         return False
     return any(pat in page_url for pat in _LOGIN_URL_PATTERNS)
+
+
+def _wait_for_page_ready(page, timeout_ms=PAGE_TIMEOUT_MS):
+    """Wait for the page to finish loading with intelligent fallbacks.
+
+    First waits for the 'load' event (DOM + all subresources), then waits
+    up to NETWORK_IDLE_TIMEOUT_MS for the network to go idle.  Pages with
+    constant polling (analytics, WebSockets) will proceed after the idle
+    timeout without blocking the capture.
+    """
+    try:
+        page.wait_for_load_state("load", timeout=timeout_ms)
+    except PlaywrightTimeout:
+        return  # page didn't finish loading; proceed with best effort
+    try:
+        page.wait_for_load_state(
+            "networkidle", timeout=min(timeout_ms, NETWORK_IDLE_TIMEOUT_MS)
+        )
+    except PlaywrightTimeout:
+        pass  # page loaded but still has active connections; proceed anyway
 
 
 def hide_sticky_elements(page):
@@ -355,23 +546,93 @@ def expand_scrollable_containers(page):
         pass
 
 
-def open_browser(pw, system_name: str, system_config: dict, profile_dir: str | None):
+def _sanitize_session_file(session_path: Path):
+    """Fix common issues in session JSON files before Playwright loads them.
+
+    - Converts millisecond expires values (>10 billion) to seconds.
+    - Converts expires=0 to expires=-1 (session cookie).
+    - Forces secure=True on __Secure- and __Host- prefixed cookies
+      (required by Chrome's cookie prefix rules).
+    """
+    try:
+        data = json.loads(session_path.read_text())
+        changed = False
+        for cookie in data.get("cookies", []):
+            exp = cookie.get("expires")
+            if exp is not None:
+                if exp == 0:
+                    cookie["expires"] = -1
+                    changed = True
+                elif exp > 10_000_000_000:
+                    cookie["expires"] = exp // 1000
+                    changed = True
+            # __Secure- and __Host- prefixed cookies must have secure=true
+            name = cookie.get("name", "")
+            if (name.startswith("__Secure-") or name.startswith("__Host-")) and not cookie.get("secure"):
+                cookie["secure"] = True
+                changed = True
+        if changed:
+            session_path.write_text(json.dumps(data, indent=2))
+    except Exception:
+        pass
+
+
+def _safe_inject_title(page, tag: str):
+    """Inject a persistent system-name badge into the page corner."""
+    try:
+        page.evaluate("""(tag) => {
+            if (document.getElementById('__compliance_badge')) return;
+            const el = document.createElement('div');
+            el.id = '__compliance_badge';
+            el.textContent = tag;
+            el.style.cssText = 'position:fixed;top:12px;right:12px;z-index:2147483647;' +
+                'background:#1a1a2e;color:#fff;font:bold 16px/1 system-ui,sans-serif;' +
+                'padding:8px 16px;border:2px solid #e94560;border-radius:6px;' +
+                'pointer-events:none;user-select:none;opacity:0.95;';
+            (document.body || document.documentElement).appendChild(el);
+        }""", tag)
+    except Exception:
+        pass
+
+
+def open_browser(pw, system_name: str, system_config: dict, profile_dir: str | None,
+                 force_login: bool = False):
     """Launch a browser and navigate to the login page.
 
     Returns (page, browser, context, needs_login).
     If a session_file is configured and exists, loads it into the context
-    and skips manual login.
+    and skips manual login.  When *force_login* is True the existing session
+    is ignored so the user can re-authenticate (used by Login & Save).
     """
     launch_args = {"headless": False, "args": ["--start-maximized", "--no-focus-on-navigate"]}
     session_file = system_config.get("session_file")
-    session_path = Path(session_file) if session_file else None
-    has_session = session_path and session_path.exists()
+    session_disabled = system_config.get("session_disabled", False)
+    session_path = Path(session_file) if session_file and not session_disabled else None
+    has_session = session_path and session_path.exists() and not force_login
+    login_url = system_config.get("login_url")
+
+    # Use headless mode when we won't need user interaction (session loaded
+    # or public site).  This keeps browsers entirely in the background.
+    needs_headed = not has_session and bool(login_url)
+    if not needs_headed:
+        launch_args = {"headless": True}
+
+    if has_session:
+        _sanitize_session_file(session_path)
+
+    # In headless mode, set a wide viewport since there's no window to maximize.
+    # In headed mode, no_viewport=True lets --start-maximized control the size.
+    viewport_opts = (
+        {"viewport": {"width": 1920, "height": 1080}}
+        if not needs_headed
+        else {"no_viewport": True}
+    )
 
     if profile_dir:
         profile_path = Path(profile_dir) / system_name
         profile_path.mkdir(parents=True, exist_ok=True)
         context = pw.chromium.launch_persistent_context(
-            str(profile_path), **launch_args, no_viewport=True,
+            str(profile_path), **launch_args, **viewport_opts,
             **(dict(storage_state=str(session_path)) if has_session else {}),
         )
         page = context.pages[0] if context.pages else context.new_page()
@@ -379,12 +640,11 @@ def open_browser(pw, system_name: str, system_config: dict, profile_dir: str | N
     else:
         browser = pw.chromium.launch(**launch_args)
         context = browser.new_context(
-            no_viewport=True,
+            **viewport_opts,
             **(dict(storage_state=str(session_path)) if has_session else {}),
         )
         page = context.new_page()
 
-    login_url = system_config.get("login_url")
     needs_login = False
 
     if has_session:
@@ -393,19 +653,47 @@ def open_browser(pw, system_name: str, system_config: dict, profile_dir: str | N
         # This lets SSO redirects (e.g. Microsoft login) complete once,
         # so subsequent concurrent tabs won't race on the SSO flow.
         evidence = system_config.get("evidence", [])
-        if evidence:
-            warmup_url = evidence[0]["url"]
+        warmup_url = (evidence[0]["url"] if evidence
+                      else system_config.get("_test_url") or login_url)
+        if warmup_url:
             print(f"  [{system_name.upper()}] Warming up session...", end="", flush=True)
             try:
-                page.goto(warmup_url, timeout=PAGE_TIMEOUT_MS, wait_until="networkidle")
+                page.goto(warmup_url, timeout=PAGE_TIMEOUT_MS, wait_until="load")
             except PlaywrightTimeout:
-                try:
-                    page.goto(warmup_url, timeout=PAGE_TIMEOUT_MS, wait_until="load")
-                except Exception:
-                    pass
+                pass  # proceed with best effort
             print(f"\r  [{system_name.upper()}] Session ready" + " " * 30)
     elif login_url:
         print(f"  [{system_name.upper()}] Opening login: {login_url}")
+        # Register init script BEFORE navigation — runs on every page load automatically
+        tag = system_name.upper()
+        hint = system_config.get("login_hint", "")
+        context.add_init_script("""(() => {
+            const tag = """ + json.dumps(tag) + """;
+            const hint = """ + json.dumps(hint) + """;
+            const inject = () => {
+                if (document.getElementById('__compliance_badge')) return;
+                const wrap = document.createElement('div');
+                wrap.id = '__compliance_badge';
+                wrap.style.cssText = 'position:fixed;top:12px;right:12px;z-index:2147483647;' +
+                    'display:flex;flex-direction:column;align-items:flex-end;gap:6px;' +
+                    'pointer-events:none;user-select:none;';
+                const el = document.createElement('div');
+                el.textContent = tag;
+                el.style.cssText = 'background:#1a1a2e;color:#fff;font:bold 16px/1 system-ui,sans-serif;' +
+                    'padding:8px 16px;border:2px solid #e94560;border-radius:6px;opacity:0.95;';
+                wrap.appendChild(el);
+                if (hint) {
+                    const h = document.createElement('div');
+                    h.textContent = hint;
+                    h.style.cssText = 'background:#e94560;color:#fff;font:bold 12px/1 system-ui,sans-serif;' +
+                        'padding:5px 12px;border-radius:4px;opacity:0.95;';
+                    wrap.appendChild(h);
+                }
+                (document.body || document.documentElement).appendChild(wrap);
+            };
+            if (document.body) inject();
+            else document.addEventListener('DOMContentLoaded', inject);
+        })()""")
         page.goto(login_url, timeout=PAGE_TIMEOUT_MS, wait_until="domcontentloaded")
         needs_login = True
     else:
@@ -416,6 +704,7 @@ def open_browser(pw, system_name: str, system_config: dict, profile_dir: str | N
 
 def _screenshot_page(page, item, file_path, system_name):
     """Apply capture_mode logic and take the screenshot."""
+    tag = system_name.upper()
     if "viewport" in item:
         page.set_viewport_size(item["viewport"])
 
@@ -429,14 +718,14 @@ def _screenshot_page(page, item, file_path, system_name):
             if el:
                 el.scroll_into_view_if_needed(timeout=3000)
                 el.click()
-                print(f"    [click] clicked: {click_sel}")
+                print(f"    [{tag}] [click] clicked: {click_sel}")
                 time.sleep(pause)
                 try:
                     page.wait_for_load_state("networkidle", timeout=10000)
                 except PlaywrightTimeout:
                     pass
         except PlaywrightTimeout:
-            print(f"    [click] selector not found: {click_sel}")
+            print(f"    [{tag}] [click] selector not found: {click_sel}")
 
     # Pre-screenshot interaction: click a selector repeatedly until it disappears
     if "click_all" in item:
@@ -445,7 +734,7 @@ def _screenshot_page(page, item, file_path, system_name):
         try:
             page.wait_for_selector(click_sel, state="visible", timeout=10000)
         except PlaywrightTimeout:
-            print(f"    [click_all] selector not found: {click_sel}")
+            print(f"    [{tag}] [click_all] selector not found: {click_sel}")
         clicks = 0
         while True:
             el = page.query_selector(click_sel)
@@ -463,7 +752,7 @@ def _screenshot_page(page, item, file_path, system_name):
                 pass
             time.sleep(pause)
         if clicks:
-            print(f"    [click_all] clicked {clicks} time(s)")
+            print(f"    [{tag}] [click_all] clicked {clicks} time(s)")
 
     capture_mode = item.get("capture_mode", "viewport")
 
@@ -498,7 +787,7 @@ def _screenshot_page(page, item, file_path, system_name):
                     document.body.style.setProperty('height', 'auto', 'important');
                 }
             """, sel)
-            print(f"    [expand] targeted: {sel}")
+            print(f"    [{tag}] [expand] targeted: {sel}")
         # Neutralise vh-based heights that cause duplication when viewport grows
         page.evaluate("""
             (() => {
@@ -581,17 +870,26 @@ def capture_evidence(
     print(f"  Capturing: {system_name.upper()} (max {max_tabs} concurrent tabs)")
     print(f"{'=' * 60}")
 
+    system_start = time.monotonic()
     log_entries = []
     items = system_config["evidence"]
+    tag = system_name.upper()
 
     def _capture_items(items_to_capture: list[dict]) -> list[dict]:
-        """Run a single pass of batched capture for the given items."""
+        """Run a single pass of batched capture for the given items.
+
+        Batches are truly parallel: all tabs navigate at once (wait_until=commit),
+        then each page is waited on individually with smart load detection,
+        then screenshots are taken.
+        """
         entries = []
         for batch_start in range(0, len(items_to_capture), max_tabs):
             batch = items_to_capture[batch_start:batch_start + max_tabs]
-            loaded_pages = []  # (page, item, entry, file_path)
+            # (page, item, entry, file_path, item_start, timeout_ms)
+            navigated = []
+            loaded_pages = []  # (page, item, entry, file_path, wait_elapsed)
 
-            # ── Open tabs and navigate ───────────────────────────────────
+            # ── Phase 1: Open all tabs and start navigation ──────────
             for item in batch:
                 entry = {
                     "system": system_name,
@@ -603,6 +901,7 @@ def capture_evidence(
                     "error": None,
                     "file_path": None,
                     "captured_at": None,
+                    "elapsed_s": None,
                 }
 
                 file_path = system_dir / f"{item['file_name']}.png"
@@ -611,30 +910,51 @@ def capture_evidence(
                 if no_overwrite and file_path.exists():
                     entry["status"] = "skipped"
                     entry["file_path"] = str(file_path.relative_to(output_dir))
-                    print(f"  [SKIP]  {item['file_name']} — already exists")
+                    print(f"  [{tag}] [SKIP]  {item['file_name']} — already exists")
                     entries.append(entry)
                     continue
 
                 page = context.new_page()
+                item_start = time.monotonic()
                 try:
                     # Per-evidence timeout (seconds) -> system -> global default
                     timeout_ms = item.get("page_timeout", system_timeout_ms // 1000) * 1000
 
-                    print(f"  [....] Loading: {item['file_name']}", end="", flush=True)
-                    try:
-                        page.goto(item["url"], timeout=timeout_ms, wait_until="networkidle")
-                    except PlaywrightTimeout:
-                        page.goto(item["url"], timeout=timeout_ms, wait_until="load")
+                    # Navigate with 'commit' — returns as soon as the server
+                    # responds, allowing other tabs to start loading in parallel.
+                    page.goto(item["url"], timeout=timeout_ms, wait_until="commit")
+                    navigated.append((page, item, entry, file_path, item_start, timeout_ms))
 
-                    # If the page was redirected to a login/SSO page, wait for
-                    # another tab's SSO flow to complete and retry once.
+                except PlaywrightTimeout:
+                    entry["error"] = "Timed out connecting to page"
+                    entry["elapsed_s"] = round(time.monotonic() - item_start, 1)
+                    print(f"  [{tag}] [FAIL]  {item['file_name']} — connection timed out")
+                    entries.append(entry)
+                    page.close()
+                except Exception as e:
+                    entry["error"] = str(e)
+                    entry["elapsed_s"] = round(time.monotonic() - item_start, 1)
+                    print(f"  [{tag}] [FAIL]  {item['file_name']} — {e}")
+                    entries.append(entry)
+                    page.close()
+
+            # ── Phase 2: Confirm load on each page (should be near-
+            #    instant since pages started loading in Phase 1) ───────
+            for page, item, entry, file_path, item_start, timeout_ms in navigated:
+                try:
+                    wait_start = time.monotonic()
+                    print(f"  [{tag}] [....]  {item['file_name']}", end="", flush=True)
+                    try:
+                        page.wait_for_load_state("load", timeout=timeout_ms)
+                    except PlaywrightTimeout:
+                        pass  # proceed with best effort
+
+                    # If redirected to login/SSO, wait and retry once.
                     if _looks_like_login_redirect(page.url, item["url"]):
-                        print(f"\r  [SSO]   {item['file_name']} — redirected to login, retrying...", flush=True)
+                        print(f"\r  [{tag}] [SSO]   {item['file_name']} — redirected to login, retrying...", flush=True)
                         page.wait_for_timeout(3000)
-                        try:
-                            page.goto(item["url"], timeout=timeout_ms, wait_until="networkidle")
-                        except PlaywrightTimeout:
-                            page.goto(item["url"], timeout=timeout_ms, wait_until="load")
+                        page.goto(item["url"], timeout=timeout_ms, wait_until="commit")
+                        _wait_for_page_ready(page, timeout_ms)
 
                     if "wait_for_selector" in item:
                         page.wait_for_selector(item["wait_for_selector"], timeout=timeout_ms)
@@ -645,44 +965,59 @@ def capture_evidence(
                         page.wait_for_selector(selector, timeout=timeout_ms)
                         page.fill(selector, item["type_text"])
                         page.press(selector, "Enter")
-                        page.wait_for_load_state("networkidle")
+                        try:
+                            page.wait_for_load_state("networkidle", timeout=NETWORK_IDLE_TIMEOUT_MS)
+                        except PlaywrightTimeout:
+                            pass
 
+                    wait_elapsed = time.monotonic() - wait_start
                     hide_banners(page, system_name)
-                    loaded_pages.append((page, item, entry, file_path))
-                    print(f"\r  [LOAD]  {item['file_name']:<50}")
+                    loaded_pages.append((page, item, entry, file_path, wait_elapsed))
+                    print(f"\r  [{tag}] [LOAD]  {item['file_name']:<50}")
 
                 except PlaywrightTimeout:
                     entry["error"] = "Timed out loading page"
-                    print(f"\r  [FAIL]  {item['file_name']} — timed out")
+                    entry["elapsed_s"] = round(time.monotonic() - item_start, 1)
+                    print(f"\r  [{tag}] [FAIL]  {item['file_name']} — timed out")
                     entries.append(entry)
                     page.close()
                 except Exception as e:
                     entry["error"] = str(e)
-                    print(f"\r  [FAIL]  {item['file_name']} — {e}")
+                    entry["elapsed_s"] = round(time.monotonic() - item_start, 1)
+                    print(f"\r  [{tag}] [FAIL]  {item['file_name']} — {e}")
                     entries.append(entry)
                     page.close()
 
             if not loaded_pages:
                 continue
 
-            # ── Shared delay — all pages in the batch loaded in parallel ─
-            max_batch_delay = max(item.get("delay", system_delay) for _, item, _, _ in loaded_pages)
-            time.sleep(max_batch_delay)
+            # ── Phase 3: Shared settle + explicit delay ──────────────
+            explicit_delay = max(
+                item.get("delay", system_delay)
+                for _, item, _, _, _ in loaded_pages
+            )
+            settle = max(SETTLE_DELAY_S, explicit_delay)
+            time.sleep(settle)
 
-            # ── Screenshot all loaded pages ──────────────────────────────
-            for page, item, entry, file_path in loaded_pages:
+            # ── Phase 4: Screenshot all loaded pages ─────────────────
+            for page, item, entry, file_path, wait_elapsed in loaded_pages:
                 try:
+                    shot_start = time.monotonic()
                     _screenshot_page(page, item, file_path, system_name)
 
                     now = datetime.now(timezone.utc).isoformat()
                     entry["status"] = "success"
                     entry["file_path"] = str(file_path.relative_to(output_dir))
                     entry["captured_at"] = now
-                    print(f"  [OK]    {item['file_name']}")
+                    elapsed = wait_elapsed + (time.monotonic() - shot_start)
+                    entry["elapsed_s"] = round(elapsed, 1)
+                    print(f"  [{tag}] [OK]    {item['file_name']}  ({elapsed:.1f}s)", flush=True)
 
                 except Exception as e:
                     entry["error"] = str(e)
-                    print(f"  [FAIL]  {item['file_name']} — {e}")
+                    elapsed = wait_elapsed + (time.monotonic() - shot_start)
+                    entry["elapsed_s"] = round(elapsed, 1)
+                    print(f"  [{tag}] [FAIL]  {item['file_name']} — {e}  ({elapsed:.1f}s)", flush=True)
                 finally:
                     entries.append(entry)
                     page.close()
@@ -698,7 +1033,7 @@ def capture_evidence(
         if not failed_names:
             break
         retry_items = [item for item in items if item["file_name"] in failed_names]
-        print(f"\n  ↻ Retry {attempt}/{max_retries} for {len(retry_items)} failed item(s)...")
+        print(f"\n  [{tag}] ↻ Retry {attempt}/{max_retries} for {len(retry_items)} failed item(s)...", flush=True)
         retry_entries = _capture_items(retry_items)
 
         # Replace failed entries with retry results
@@ -709,18 +1044,269 @@ def capture_evidence(
         ]
 
     # ── Per-system recap ─────────────────────────────────────────
+    system_elapsed = time.monotonic() - system_start
     succeeded = sum(1 for e in log_entries if e["status"] == "success")
     skipped = sum(1 for e in log_entries if e["status"] == "skipped")
     failed = sum(1 for e in log_entries if e["status"] == "failed")
     total = len(log_entries)
-    print(f"\n  {system_name.upper()} done: {succeeded}/{total} captured", end="")
+    recap = f"\n  {system_name.upper()} done: {succeeded}/{total} captured  ({system_elapsed:.1f}s)"
     if skipped:
-        print(f"  |  {skipped} skipped", end="")
+        recap += f"  |  {skipped} skipped"
     if failed:
-        print(f"  |  {failed} failed", end="")
-    print()
+        recap += f"  |  {failed} failed"
+    print(recap, flush=True)
 
     return log_entries
+
+
+def capture_evidence_parallel(
+    systems: list[tuple[str, dict, object]],
+    output_dir: Path,
+    delay: int,
+    no_overwrite: bool,
+) -> tuple[list[dict], dict[str, float]]:
+    """Capture evidence from all systems with cross-system parallelism.
+
+    Interleaves evidence from all systems into shared batches — tabs from
+    different systems open and load concurrently in a single round.
+    Stays on the main thread (Playwright's sync API greenlet requirement).
+
+    Returns (all_log_entries, system_timings).
+    """
+
+    # ── Per-system state ─────────────────────────────────────────────
+    class _Sys:
+        __slots__ = (
+            "name", "tag", "config", "context", "out_dir", "max_tabs",
+            "max_retries", "sys_delay", "timeout_ms", "items", "cursor",
+            "entries", "start",
+        )
+
+        def __init__(self, name, config, context):
+            self.name = name
+            self.tag = name.upper()
+            self.config = config
+            self.context = context
+            self.out_dir = output_dir / name
+            self.out_dir.mkdir(parents=True, exist_ok=True)
+            self.max_tabs = config.get("max_tabs", DEFAULT_MAX_TABS)
+            self.max_retries = config.get("retries", DEFAULT_RETRIES)
+            self.sys_delay = config.get("delay", delay)
+            self.timeout_ms = (
+                config.get("page_timeout", PAGE_TIMEOUT_MS // 1000) * 1000
+            )
+            self.items = config["evidence"]
+            self.cursor = 0
+            self.entries: list[dict] = []
+            self.start = time.monotonic()
+
+    ss = [_Sys(n, c, ctx) for n, c, ctx in systems]
+
+    total_items = sum(len(s.items) for s in ss)
+    print(f"\n{'=' * 60}")
+    print(f"  Capturing {total_items} evidence across {len(ss)} system(s)")
+    for s in ss:
+        print(f"    {s.tag}: {len(s.items)} items (max {s.max_tabs} tabs)")
+    print(f"{'=' * 60}")
+
+    # ── Batch processor (used for both initial pass + retries) ───────
+    def _process_batch(work: list[tuple["_Sys", list[dict]]]):
+        """Navigate → wait → delay → screenshot a cross-system batch."""
+        navigated: list[tuple] = []
+        loaded: list[tuple] = []
+
+        # Phase 1 — open tabs and start navigation (fast, commit)
+        for s, items_batch in work:
+            for item in items_batch:
+                entry = {
+                    "system": s.name,
+                    "file_name": item["file_name"],
+                    "description": item["description"],
+                    "category": item.get("category"),
+                    "url": item["url"],
+                    "status": "failed",
+                    "error": None,
+                    "file_path": None,
+                    "captured_at": None,
+                    "elapsed_s": None,
+                }
+                file_path = s.out_dir / f"{item['file_name']}.png"
+
+                if no_overwrite and file_path.exists():
+                    entry["status"] = "skipped"
+                    entry["file_path"] = str(file_path.relative_to(output_dir))
+                    print(f"  [{s.tag}] [SKIP]  {item['file_name']} — already exists")
+                    s.entries.append(entry)
+                    continue
+
+                page = s.context.new_page()
+                t0 = time.monotonic()
+                try:
+                    tms = item.get("page_timeout", s.timeout_ms // 1000) * 1000
+                    page.goto(item["url"], timeout=tms, wait_until="commit")
+                    navigated.append((s, page, item, entry, file_path, t0, tms))
+                except PlaywrightTimeout:
+                    entry["error"] = "Timed out connecting to page"
+                    entry["elapsed_s"] = round(time.monotonic() - t0, 1)
+                    print(f"  [{s.tag}] [FAIL]  {item['file_name']} — connection timed out")
+                    s.entries.append(entry)
+                    page.close()
+                except Exception as e:
+                    entry["error"] = str(e)
+                    entry["elapsed_s"] = round(time.monotonic() - t0, 1)
+                    print(f"  [{s.tag}] [FAIL]  {item['file_name']} — {e}")
+                    s.entries.append(entry)
+                    page.close()
+
+        if not navigated:
+            return
+
+        # Phase 2 — confirm load on each page (should be near-instant
+        #           since pages started loading in Phase 1)
+        for s, page, item, entry, file_path, t0, tms in navigated:
+            try:
+                wait_start = time.monotonic()
+                print(f"  [{s.tag}] [....]  {item['file_name']}", end="", flush=True)
+                try:
+                    page.wait_for_load_state("load", timeout=tms)
+                except PlaywrightTimeout:
+                    pass  # proceed with best effort
+
+                if _looks_like_login_redirect(page.url, item["url"]):
+                    print(
+                        f"\r  [{s.tag}] [SSO]   {item['file_name']}"
+                        " — redirected to login, retrying...",
+                        flush=True,
+                    )
+                    page.wait_for_timeout(3000)
+                    page.goto(item["url"], timeout=tms, wait_until="commit")
+                    _wait_for_page_ready(page, tms)
+
+                if "wait_for_selector" in item:
+                    page.wait_for_selector(
+                        item["wait_for_selector"], timeout=tms
+                    )
+
+                if "type_text" in item:
+                    sel = item.get("type_selector", "input")
+                    page.wait_for_selector(sel, timeout=tms)
+                    page.fill(sel, item["type_text"])
+                    page.press(sel, "Enter")
+                    try:
+                        page.wait_for_load_state(
+                            "networkidle", timeout=NETWORK_IDLE_TIMEOUT_MS
+                        )
+                    except PlaywrightTimeout:
+                        pass
+
+                wait_elapsed = time.monotonic() - wait_start
+                hide_banners(page, s.name)
+                loaded.append((s, page, item, entry, file_path, wait_elapsed))
+                print(f"\r  [{s.tag}] [LOAD]  {item['file_name']:<50}")
+
+            except PlaywrightTimeout:
+                entry["error"] = "Timed out loading page"
+                entry["elapsed_s"] = round(time.monotonic() - t0, 1)
+                print(f"\r  [{s.tag}] [FAIL]  {item['file_name']} — timed out")
+                s.entries.append(entry)
+                page.close()
+            except Exception as e:
+                entry["error"] = str(e)
+                entry["elapsed_s"] = round(time.monotonic() - t0, 1)
+                print(f"\r  [{s.tag}] [FAIL]  {item['file_name']} — {e}")
+                s.entries.append(entry)
+                page.close()
+
+        if not loaded:
+            return
+
+        # Phase 3 — shared settle + explicit delay
+        explicit_delay = max(
+            it.get("delay", s.sys_delay) for s, _, it, _, _, _ in loaded
+        )
+        settle = max(SETTLE_DELAY_S, explicit_delay)
+        time.sleep(settle)
+
+        # Phase 4 — screenshot all loaded pages
+        for s, page, item, entry, file_path, wait_elapsed in loaded:
+            try:
+                shot_start = time.monotonic()
+                _screenshot_page(page, item, file_path, s.name)
+                entry["status"] = "success"
+                entry["file_path"] = str(file_path.relative_to(output_dir))
+                entry["captured_at"] = datetime.now(timezone.utc).isoformat()
+                elapsed = wait_elapsed + (time.monotonic() - shot_start)
+                entry["elapsed_s"] = round(elapsed, 1)
+                print(f"  [{s.tag}] [OK]    {item['file_name']}  ({elapsed:.1f}s)", flush=True)
+            except Exception as e:
+                entry["error"] = str(e)
+                elapsed = wait_elapsed + (time.monotonic() - shot_start)
+                entry["elapsed_s"] = round(elapsed, 1)
+                print(
+                    f"  [{s.tag}] [FAIL]  {item['file_name']} — {e}"
+                    f"  ({elapsed:.1f}s)",
+                    flush=True,
+                )
+            finally:
+                s.entries.append(entry)
+                page.close()
+
+    # ── Main capture: interleaved rounds ─────────────────────────────
+    while any(s.cursor < len(s.items) for s in ss):
+        work = []
+        for s in ss:
+            remaining = len(s.items) - s.cursor
+            if remaining <= 0:
+                continue
+            count = min(s.max_tabs, remaining)
+            work.append((s, s.items[s.cursor : s.cursor + count]))
+            s.cursor += count
+        if work:
+            _process_batch(work)
+
+    # ── Per-system retries ───────────────────────────────────────────
+    for s in ss:
+        for attempt in range(1, s.max_retries + 1):
+            failed_names = {
+                e["file_name"] for e in s.entries if e["status"] == "failed"
+            }
+            if not failed_names:
+                break
+            retry_items = [
+                it for it in s.items if it["file_name"] in failed_names
+            ]
+            print(
+                f"\n  [{s.tag}] ↻ Retry {attempt}/{s.max_retries}"
+                f" for {len(retry_items)} failed item(s)..."
+            )
+            pre = len(s.entries)
+            _process_batch([(s, retry_items)])
+            # Replace old failed entries with retry results
+            retry_map = {e["file_name"]: e for e in s.entries[pre:]}
+            s.entries = [
+                retry_map.pop(e["file_name"]) if e["file_name"] in retry_map else e
+                for e in s.entries[:pre]
+            ]
+
+    # ── Per-system recap ─────────────────────────────────────────────
+    all_entries: list[dict] = []
+    timings: dict[str, float] = {}
+    for s in ss:
+        elapsed = time.monotonic() - s.start
+        timings[s.name] = round(elapsed, 1)
+        succeeded = sum(1 for e in s.entries if e["status"] == "success")
+        skipped_ct = sum(1 for e in s.entries if e["status"] == "skipped")
+        failed_ct = sum(1 for e in s.entries if e["status"] == "failed")
+        total = len(s.entries)
+        recap = f"\n  {s.tag} done: {succeeded}/{total} captured  ({elapsed:.1f}s)"
+        if skipped_ct:
+            recap += f"  |  {skipped_ct} skipped"
+        if failed_ct:
+            recap += f"  |  {failed_ct} failed"
+        print(recap, flush=True)
+        all_entries.extend(s.entries)
+
+    return all_entries, timings
 
 
 def filter_evidence(system_config: dict, categories: list[str] | None,
@@ -775,8 +1361,8 @@ def main():
     )
     parser.add_argument(
         "--config",
-        default="config.yaml",
-        help="Path to YAML config file (default: config.yaml)",
+        default=str(_APP_DIR / "config.yaml"),
+        help="Path to YAML config file (default: config.yaml next to the executable)",
     )
     parser.add_argument(
         "--output",
@@ -817,6 +1403,11 @@ def main():
         help="Save browser session state (cookies) per system to this directory after login",
     )
     parser.add_argument(
+        "--force-login",
+        action="store_true",
+        help="Ignore existing sessions and force headed login (used by Login & Save)",
+    )
+    parser.add_argument(
         "--profile",
         metavar="NAME",
         help="Use a named profile from config to select systems (e.g., --profile security)",
@@ -851,7 +1442,7 @@ def main():
     if args.evidence_filter:
         for token in args.evidence_filter:
             sys_part, _, idx_part = token.partition(":")
-            if sys_part and idx_part:
+            if sys_part:
                 evidence_index_filter[sys_part] = [int(i) for i in idx_part.split(",") if i.isdigit()]
 
     config = load_config(args.config)
@@ -863,7 +1454,9 @@ def main():
         for system_name, cookie_file in args.import_cookies:
             if system_name not in config["systems"]:
                 print(f"Warning: system '{system_name}' not in config, importing anyway.")
-            session_path = import_cookies_to_session(cookie_file, system_name, str(session_dir))
+            ev_urls = [e["url"] for e in config["systems"].get(system_name, {}).get("evidence", []) if e.get("url")]
+            session_path = import_cookies_to_session(cookie_file, system_name, str(session_dir),
+                                                     evidence_urls=ev_urls)
             # Auto-set session_file on the system so login is skipped
             if system_name in config["systems"]:
                 config["systems"][system_name]["session_file"] = session_path
@@ -895,13 +1488,48 @@ def main():
         if items:
             # Replace evidence list with filtered subset
             systems_to_run[name] = {**cfg, "evidence": items}
+        elif name in evidence_index_filter and idx_filter == []:
+            # Explicitly included with empty indices (e.g. "gitlab:" for
+            # login-only or session-test mode) — include with no evidence.
+            # Stash the first real evidence URL so session test can navigate there.
+            first_url = cfg["evidence"][0]["url"] if cfg.get("evidence") else None
+            systems_to_run[name] = {**cfg, "evidence": [], "_test_url": first_url}
     if not systems_to_run:
         print("No matching systems found in config. Check --systems filter.")
         sys.exit(1)
 
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    # ── Resolve dynamic URLs (per-evidence API chains) ─────────────
+    has_dynamic = any(
+        ev.get("dynamic_url")
+        for cfg in systems_to_run.values()
+        for ev in cfg.get("evidence", [])
+    )
+    if has_dynamic:
+        print(f"\n{'=' * 60}")
+        print(f"  Resolving dynamic URLs…")
+        print(f"{'=' * 60}")
+        n = resolve_dynamic_urls(
+            systems_to_run,
+            base_dir=Path(args.config).resolve().parent,
+        )
+        if n == 0:
+            print("  ✗ No dynamic URLs resolved — some captures may fail")
+
     all_log_entries = []
+    system_timings = {}
+    run_start = time.monotonic()
+
+    # Prevent macOS display/idle sleep during capture
+    caffeinate_proc = None
+    if sys.platform == "darwin":
+        try:
+            caffeinate_proc = subprocess.Popen(
+                ["caffeinate", "-di", "-w", str(os.getpid())]
+            )
+        except Exception:
+            pass
 
     with sync_playwright() as pw:
         # ── Phase 1: Open browsers and login pages ───────────────────
@@ -912,9 +1540,11 @@ def main():
         print(f"  Opening browsers...")
         print(f"{'=' * 60}")
 
+        force_login = bool(args.force_login)
         for system_name, system_config in systems_to_run.items():
             page, browser, context, needs_login = open_browser(
-                pw, system_name, system_config, args.profile_dir
+                pw, system_name, system_config, args.profile_dir,
+                force_login=force_login,
             )
             browsers.append((system_name, system_config, page, browser, context))
             if needs_login:
@@ -923,21 +1553,11 @@ def main():
         # ── Prompt once for all logins ───────────────────────────────
         if systems_needing_login:
             print(f"\n{'=' * 60}")
-            print(f"  Complete login in all browser windows:")
+            print(f"  Complete login in each browser window.")
+            print(f"  Each window's badge shows the system name.")
+            print()
             for name in systems_needing_login:
-                label = f"    - {name.upper()}"
-                if name.startswith("aws"):
-                    label += "  ⚠  Select the \"FullReadOnly\" role when prompted"
-                print(label)
-            # Extra AWS reminder block
-            aws_systems = [n for n in systems_needing_login if n.startswith("aws")]
-            if aws_systems:
-                print(f"\n  ┌──────────────────────────────────────────────────────┐")
-                print(f"  │  AWS LOGIN REMINDER                                 │")
-                print(f"  │  After SSO, you will see a role selection screen.    │")
-                print(f"  │  Choose: FullReadOnly                                │")
-                print(f"  │  This ensures read-only access for evidence capture. │")
-                print(f"  └──────────────────────────────────────────────────────┘")
+                print(f"    - [{name.upper()}]")
             print(f"{'=' * 60}")
             input(f"\n  >> Press ENTER when all logins are complete...\n")
 
@@ -947,7 +1567,7 @@ def main():
                 session_dir.mkdir(parents=True, exist_ok=True)
                 for sname, scfg, spage, sbrowser, sctx in browsers:
                     if sname in systems_needing_login:
-                        session_path = session_dir / f"{sname}.json"
+                        session_path = session_dir / f"{sname}.login.json"
                         sctx.storage_state(path=str(session_path))
                         print(f"  [{sname.upper()}] Session saved to {session_path}")
         else:
@@ -966,18 +1586,32 @@ def main():
                 pass  # non-critical
 
         # ── Phase 2: Capture all evidence ────────────────────────────
-        for system_name, system_config, page, browser, context in browsers:
-            try:
-                entries = capture_evidence(
-                    system_name,
-                    system_config,
-                    context,
-                    output_dir,
-                    args.delay,
-                    args.no_overwrite,
-                )
-                all_log_entries.extend(entries)
-            finally:
+        # Check if this is a session-test run (all evidence lists empty)
+        total_evidence = sum(len(cfg["evidence"]) for _, cfg, *_ in browsers)
+        if total_evidence == 0:
+            print(f"\n{'=' * 60}")
+            print(f"  Session test mode — verify you are logged in.")
+            print(f"  Check each browser window, then press ENTER to close.")
+            print(f"{'=' * 60}")
+            input(f"\n  >> Press ENTER to close all browsers...\n")
+            for _, _, page, browser, context in browsers:
+                if browser:
+                    browser.close()
+                else:
+                    context.close()
+        else:
+            # Capture all systems with cross-system parallelism
+            sys_list = [
+                (sn, sc, ctx) for sn, sc, _pg, _br, ctx in browsers
+            ]
+            entries, timings = capture_evidence_parallel(
+                sys_list, output_dir, args.delay, args.no_overwrite,
+            )
+            all_log_entries.extend(entries)
+            system_timings.update(timings)
+
+            # Close all browsers
+            for _, _, _page, browser, context in browsers:
                 if browser:
                     browser.close()
                 else:
@@ -1002,14 +1636,21 @@ def main():
         json.dump(manifest, f, indent=2)
 
     # ── Write run_log.json (all entries) ─────────────────────────────────
+    total_elapsed = time.monotonic() - run_start
     run_log = {
         "run_started_at": datetime.now(timezone.utc).isoformat(),
         "output_dir": str(output_dir),
+        "total_elapsed_s": round(total_elapsed, 1),
+        "system_timings": system_timings,
         "entries": all_log_entries,
     }
     run_log_path = output_dir / "run_log.json"
     with open(run_log_path, "w") as f:
         json.dump(run_log, f, indent=2)
+
+    # ── Stop caffeinate ──────────────────────────────────────────────────
+    if caffeinate_proc:
+        caffeinate_proc.terminate()
 
     # ── Print summary ────────────────────────────────────────────────────
     total = len(all_log_entries)
@@ -1017,18 +1658,27 @@ def main():
     skipped = sum(1 for e in all_log_entries if e["status"] == "skipped")
     failed = sum(1 for e in all_log_entries if e["status"] == "failed")
 
-    print(f"\n{'=' * 60}")
-    print(f"  Run complete.")
-    print(f"  Captured: {succeeded}/{total}", end="")
+    # Format as m:ss or h:mm:ss
+    mins, secs = divmod(int(total_elapsed), 60)
+    hours, mins = divmod(mins, 60)
+    if hours:
+        time_str = f"{hours}:{mins:02d}:{secs:02d}"
+    else:
+        time_str = f"{mins}:{secs:02d}"
+
+    summary = f"\n{'=' * 60}\n"
+    summary += f"  Run complete.  Total time: {time_str}\n"
+    line = f"  Captured: {succeeded}/{total}"
     if skipped:
-        print(f"  |  Skipped: {skipped}", end="")
+        line += f"  |  Skipped: {skipped}"
     if failed:
-        print(f"  |  Failed: {failed}", end="")
-    print()
-    print(f"  Output:   {output_dir}")
-    print(f"  Manifest: {manifest_path}")
-    print(f"  Run log:  {run_log_path}")
-    print(f"{'=' * 60}\n")
+        line += f"  |  Failed: {failed}"
+    summary += line + "\n"
+    summary += f"  Output:   {output_dir}\n"
+    summary += f"  Manifest: {manifest_path}\n"
+    summary += f"  Run log:  {run_log_path}\n"
+    summary += f"{'=' * 60}\n"
+    print(summary, flush=True)
 
     if failed:
         print("Some evidence captures failed. See run_log.json for details.")
