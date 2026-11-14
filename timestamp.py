@@ -2,22 +2,29 @@
 """
 Compliance Evidence Timestamp Tool
 
-Adds a timestamp overlay to a copy of each screenshot captured by capture.py.
+Adds a timestamp overlay to each screenshot captured by capture.py.
 Reads manifest.json to get the exact capture timestamp for each image.
-Originals are never modified — timestamped copies go into a 'timestamped/' subfolder.
+By default originals are kept and timestamped copies go into a 'timestamped/'
+subfolder; with --in-place the originals are replaced by the timestamped image.
 
 Usage:
     python timestamp.py evidence/2026-03-09
+    python timestamp.py evidence/2026-03-09 --in-place
     python timestamp.py evidence/2026-03-09 --position top-left --opacity 180
 """
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
 import yaml
 from PIL import Image, ImageDraw, ImageFont
+from PIL.PngImagePlugin import PngInfo
+
+# PNG text chunk written into every timestamped image, so --in-place never stamps twice.
+TIMESTAMP_MARKER = "compliance-bot-timestamp"
 
 # Hard-coded fallbacks (used when config.yaml is missing)
 FALLBACK_DEFAULTS = {
@@ -110,6 +117,15 @@ def calculate_position(
         return img_width - box_w - margin, img_height - box_h - margin
 
 
+def is_timestamped(path: Path) -> bool:
+    # Unreadable images count as not timestamped; apply_timestamp then reports them as [FAIL]
+    try:
+        with Image.open(path) as img:
+            return TIMESTAMP_MARKER in getattr(img, "text", {})
+    except (OSError, SyntaxError, ValueError):
+        return False
+
+
 def apply_timestamp(
     src_path: Path,
     dst_path: Path,
@@ -165,7 +181,12 @@ def apply_timestamp(
     # Convert back to RGB for PNG without alpha issues
     timestamped = timestamped.convert("RGB")
     dst_path.parent.mkdir(parents=True, exist_ok=True)
-    timestamped.save(str(dst_path))
+    info = PngInfo()
+    info.add_text(TIMESTAMP_MARKER, timestamp)
+    # Write then rename, so an interrupted run never leaves a half-written original
+    tmp_path = dst_path.with_name(f".{dst_path.name}.tmp")
+    timestamped.save(str(tmp_path), format="PNG", pnginfo=info)
+    os.replace(tmp_path, dst_path)
 
 
 def main():
@@ -206,6 +227,12 @@ def main():
         action="store_true",
         help="Skip images that already have a timestamped version",
     )
+    parser.add_argument(
+        "--in-place",
+        action="store_true",
+        help="Replace the original images with the timestamped version (no 'timestamped/' "
+             "folder); images that are already timestamped are skipped",
+    )
     args = parser.parse_args()
 
     evidence_dir = Path(args.evidence_dir)
@@ -218,41 +245,69 @@ def main():
         print("Manifest is empty. No evidence to timestamp.")
         return
 
-    timestamped_dir = Path(args.output) if args.output else evidence_dir / "timestamped"
+    if args.in_place and args.output:
+        print("Error: --in-place and --output can't be used together.")
+        sys.exit(1)
+    timestamped_dir = evidence_dir if args.in_place else (
+        Path(args.output) if args.output else evidence_dir / "timestamped")
 
     processed = 0
     skipped = 0
     failed = 0
 
+    # Determine which source prefixes to timestamp:
+    # Always process originals, plus any censored subfolders that exist.
+    # In place, censored/ is skipped: OCR censoring then works on already-stamped images.
+    source_prefixes = [None]  # None = originals (file_path as-is)
+    for subfolder in ("dom-censored",) if args.in_place else ("dom-censored", "censored"):
+        if (evidence_dir / subfolder).is_dir():
+            source_prefixes.append(subfolder)
+
     for entry in manifest:
-        src = evidence_dir / entry["file_path"]
-        dst = timestamped_dir / entry["file_path"]
         timestamp = entry.get("captured_at", "unknown")
 
-        if not src.exists():
-            print(f"  [SKIP] Source not found: {src}")
-            failed += 1
-            continue
+        for prefix in source_prefixes:
+            if prefix:
+                src = evidence_dir / prefix / entry["file_path"]
+                dst = timestamped_dir / prefix / entry["file_path"]
+            else:
+                src = evidence_dir / entry["file_path"]
+                dst = timestamped_dir / entry["file_path"]
 
-        if args.no_overwrite and dst.exists():
-            print(f"  [SKIP] Already exists: {entry['file_path']}")
-            skipped += 1
-            continue
+            if not src.exists():
+                if prefix is None:
+                    # Only warn for missing originals
+                    print(f"  [SKIP] Source not found: {src}")
+                    failed += 1
+                continue
 
-        try:
-            apply_timestamp(src, dst, timestamp, args.position, args.opacity, args.font_size, ts_cfg)
-            print(f"  [OK]   {entry['file_path']}")
-            processed += 1
-        except Exception as e:
-            print(f"  [FAIL] {entry['file_path']} — {e}")
-            failed += 1
+            if args.no_overwrite and dst.exists() and not args.in_place:
+                print(f"  [SKIP] Already exists: {dst.relative_to(evidence_dir)}")
+                skipped += 1
+                continue
 
-    print(f"\nTimestamped {processed}/{len(manifest)} images.")
+            if args.in_place and is_timestamped(src):
+                print(f"  [SKIP] Already timestamped: {dst.relative_to(evidence_dir)}")
+                skipped += 1
+                continue
+
+            try:
+                apply_timestamp(src, dst, timestamp, args.position, args.opacity, args.font_size, ts_cfg)
+                rel = dst.relative_to(evidence_dir)
+                print(f"  [OK]   {rel}")
+                processed += 1
+            except Exception as e:
+                rel = dst.relative_to(evidence_dir)
+                print(f"  [FAIL] {rel} — {e}")
+                failed += 1
+
+    total = processed + skipped + failed
+    print(f"\nTimestamped {processed}/{total} images.")
     if skipped:
-        print(f"{skipped} skipped (already exist).")
+        print(f"{skipped} skipped (already {'timestamped' if args.in_place else 'exist'}).")
     if failed:
         print(f"{failed} failed — see errors above.")
-    print(f"Output: {timestamped_dir}")
+    print(f"Output: {timestamped_dir}" + (" (originals replaced)" if args.in_place else ""))
 
 
 if __name__ == "__main__":

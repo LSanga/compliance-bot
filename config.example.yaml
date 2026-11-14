@@ -1,0 +1,134 @@
+# Example configuration for the Compliance Evidence Screenshot Bot.
+# Copy to config.yaml and replace the example hosts, IDs and URLs with your own.
+# Everything is optional except `systems`; the GUI writes the `gui:` section itself.
+
+timestamp:
+  opacity: 200
+  font_size: 20
+  position: bottom-right        # top-left, top-right, bottom-left, bottom-right
+  margin: 20
+  bg_color: [0, 0, 0]
+  text_color: [255, 255, 255]
+  border_color: [255, 0, 0]
+  border_width: 3
+
+censor:
+  global_patterns:              # regexes blurred in every screenshot (OCR / DOM censoring)
+  - label: email
+    pattern: '[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}'
+  - label: ipv4
+    pattern: \b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(/\d{1,2})?\b
+  - label: uuid
+    pattern: '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+  - label: aws-arn
+    pattern: arn:aws:[\w-]{0,60}:[\w-]{0,60}:\d{0,12}:[\w\/\._\:-]{0,150}
+  global_strings: []            # exact strings to blur everywhere
+  system_patterns:
+    aws-prod:
+    - label: aws-account-id
+      pattern: \b\d{12}\b
+  system_strings:
+    aws-prod:
+    - '123456789012'            # your account ID
+    - Production Account
+  system_regions: {}            # fixed areas to blur per system: [[x1, y1, x2, y2], ...]
+  ocr:
+    pixelate_block_size: 15
+    padding: 5
+    min_confidence: 20
+    entropy_min_length: 8
+    entropy_threshold: 3.5
+  dom:
+    replacement_style: background:#000; color:#000
+
+profiles:
+  security:
+    description: Security team – all systems
+    systems: [aws-prod, okta-admin, gitlab, jira, status-page]
+  public:
+    description: Public systems only (no login required)
+    systems: [status-page]
+
+systems:
+  # Interactive (default): your Google Chrome, one shared profile for all Interactive
+  # systems, so one Okta / Microsoft sign-in covers them.
+  okta-admin:
+    login_url: https://yourcompany-admin.okta.com/
+    session_hint: interactive
+    capture_first: true         # short sessions: captured before every other system
+    max_tabs: 2
+    evidence:
+    - url: https://yourcompany-admin.okta.com/admin/groups
+      file_name: okta-groups
+      description: Okta groups
+      category: Admin access
+      capture_mode: fullpage
+
+  # Interactive – Isolated: one built-in browser per system. Use it when several
+  # systems log in to the same site with different accounts (e.g. AWS accounts).
+  aws-prod:
+    login_url: https://yourcompany.okta.com/app/amazon_aws/APP_ID/sso/saml
+    login_hint: Select the read-only role
+    session_hint: isolated
+    max_tabs: 3
+    evidence:
+    - url: https://us-east-1.console.aws.amazon.com/guardduty/home?region=us-east-1#/summary
+      file_name: aws-guardduty-enabled
+      description: GuardDuty enabled
+      category: Monitoring
+
+  gitlab:
+    host: gitlab.example.com    # needed for the API-based templates
+    login_url: https://gitlab.example.com/users/sign_in
+    session_hint: interactive
+    evidence:
+    - dynamic_url: gitlab_latest_mr      # resolved at capture time
+      project_id: 123
+      project_path: mygroup/myproject
+      file_name: gitlab-latest-mr
+      description: Latest merged merge request
+      category: Code Review
+    # Static URL with variable: one capture per value
+    - url_template: https://gitlab.example.com/mygroup/{PROJECT}/-/settings/ci_cd
+      url_variable: PROJECT
+      url_values: [frontend, backend]
+      file_name: gitlab-cicd-{PROJECT}
+      description: CI/CD settings for {PROJECT}
+      category: Code Review
+
+  jira:
+    host: yourcompany.atlassian.net
+    login_url: https://yourcompany.atlassian.net/
+    session_hint: interactive
+    evidence:
+    - dynamic_jql: 'project = SEC AND labels = "access-review" ORDER BY created DESC'
+      count: 2
+      file_name: access-review-{key}
+      description: Access review {key}
+      category: Access reviews
+      capture_mode: fullpage
+
+  freshservice:
+    login_url: https://yourcompany.freshservice.com/
+    session_hint: interactive
+    ticket_filter:              # optional: limit New Hire / Termination lists
+      workspace_id: '2'
+      requester:
+        id: 12345678901
+        name: 'Onboarding Bot'
+    evidence:
+    - dynamic_url: freshservice_new_hires
+      count: 3
+      date_range: last 6 months # or "last 1 year", or "custom" with start_date / end_date (DD-MM-YYYY)
+      file_name: freshservice-new-hire-{id}
+      description: New hire ticket {display_id}
+      category: User Provisioning
+      capture_mode: fullpage
+
+  status-page:
+    session_hint: public        # no login
+    evidence:
+    - url: https://status.example.com/
+      file_name: status-page
+      description: Public status page
+      category: Availability
